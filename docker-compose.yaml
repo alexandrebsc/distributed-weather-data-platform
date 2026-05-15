@@ -1,0 +1,169 @@
+x-airflow-env: &airflow-env
+  AIRFLOW__API__BASE_URL: http://airflow-api-server:8080
+  AIRFLOW__API_AUTH__JWT_SECRET: "cea4fbe6e8b4f45ada5b89a0aed451300b753f37a5c232f0e02b022ea94246a08c6615c2a6ef2d7ff9b8dddefec6e3fb7f75cb0307868e24f50c4dd383a1fd99"
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__FERNET_KEY: ""
+  RAW_WEATHER_TABLE_PATH: /data/spark-warehouse/raw_weather
+  NORMALIZED_WEATHER_TABLE_PATH: /data/spark-warehouse/normalized_weather
+  CLEAN_WEATHER_TABLE_PATH: /data/spark-warehouse/clean_weather
+  FAULTY_SENSORS_TABLE_PATH: /data/spark-warehouse/faulty_sensors
+  CITIES_HOURLY_WEATHER_TABLE_PATH: /data/spark-warehouse/cities_hourly_weather
+  CITIES_CSV_PATH: /data/sensor_data_publisher/cities.csv
+  SENSOR_DATA_CONSUMER_PATH: /data/sensor_data_consumer/raw
+
+x-airflow-common: &airflow-common
+  build: ./airflow
+  user: 50000:0
+  environment:
+    <<: *airflow-env
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/spark_jobs:/opt/airflow/spark_jobs
+    - ./airflow/spark_jobs_test:/opt/airflow/spark_jobs_test
+    - ./airflow/pytest.ini:/opt/airflow/pytest.ini
+    - ./airflow/logs:/opt/airflow/logs
+    - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+    - ./data/spark-warehouse:/opt/spark/spark-warehouse
+    - ./data:/data
+
+x-airflow-service: &airflow-service
+  <<: *airflow-common
+  depends_on:
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-U", "airflow" ]
+      interval: 10s
+      retries: 5
+
+  airflow-init:
+    <<: *airflow-common
+    environment:
+      <<: *airflow-env
+      PYTHONWARNINGS: ignore::SyntaxWarning
+    command: >
+      bash -c "
+        airflow db migrate &&
+        airflow connections add spark_default --conn-type spark --conn-host local || true
+      "
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-jupyter:
+    <<: *airflow-common
+    command: >
+      bash -c "jupyter lab
+      --ip=0.0.0.0
+      --port=8888
+      --no-browser
+      --IdentityProvider.token=''
+      --ServerApp.password=''
+      --ServerApp.disable_check_xsrf=True"
+    ports:
+      - "8888:8888"
+      - "4040:4040"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles:
+      - dev
+
+  airflow-api-server:
+    <<: *airflow-service
+    environment:
+      <<: *airflow-env
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    command: api-server
+    ports:
+      - "8080:8080"
+
+  airflow-scheduler:
+    <<: *airflow-service
+    command: scheduler
+
+  airflow-dag-processor:
+    <<: *airflow-service
+    command: dag-processor
+
+  airflow-triggerer:
+    <<: *airflow-service
+    command: triggerer
+
+  pubsub-emulator:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    command: >
+      gcloud beta emulators pubsub start --project=${PUBSUB_PROJECT_ID} --host-port=0.0.0.0:8085
+    ports:
+      - "8085:8085"
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8085" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pubsub-init:
+    build: ./pubsub_init
+    depends_on:
+      pubsub-emulator:
+        condition: service_healthy
+    environment:
+      PUBSUB_EMULATOR_HOST: ${PUBSUB_EMULATOR_HOST}
+      PUBSUB_PROJECT_ID: ${PUBSUB_PROJECT_ID}
+      TOPIC_ID: ${TOPIC_ID}
+      SUBSCRIPTION_ID: ${SUBSCRIPTION_ID}
+      DEAD_LETTER_TOPIC_ID: ${DEAD_LETTER_TOPIC_ID}
+      DEAD_LETTER_SUBSCRIPTION_ID: ${DEAD_LETTER_SUBSCRIPTION_ID}
+
+  sensor-data-publisher:
+    build: ./sensor_data_publisher
+    depends_on:
+      pubsub-init:
+        condition: service_completed_successfully
+    environment:
+      PUBSUB_EMULATOR_HOST: ${PUBSUB_EMULATOR_HOST}
+      PUBSUB_PROJECT_ID: ${PUBSUB_PROJECT_ID}
+      TOPIC_ID: ${TOPIC_ID}
+      START_DATE: ${START_DATE}
+      END_DATE: ${END_DATE}
+      QUANTITY_OF_SENSORS: ${QUANTITY_OF_SENSORS}
+      EVENT_FREQUENCY: ${EVENT_FREQUENCY}
+      TIME_MULTIPLIER: ${TIME_MULTIPLIER}
+      LOG_LEVEL: INFO
+    volumes:
+      - ./data/sensor_data_publisher:/data
+
+  sensor-data-consumer:
+    build: ./sensor_data_consumer
+    depends_on:
+      pubsub-init:
+        condition: service_completed_successfully
+      sensor-data-publisher:
+        condition: service_started
+    environment:
+      PUBSUB_EMULATOR_HOST: ${PUBSUB_EMULATOR_HOST}
+      PUBSUB_PROJECT_ID: ${PUBSUB_PROJECT_ID}
+      SUBSCRIPTION_ID: ${SUBSCRIPTION_ID}
+      OUTPUT_PATH: /data/raw
+      BATCH_SIZE: 50000
+      FLUSH_INTERVAL_IN_SECONDS: 300
+      LOG_LEVEL: INFO
+    volumes:
+      - ./data/sensor_data_consumer:/data
+
+volumes:
+  postgres-db:

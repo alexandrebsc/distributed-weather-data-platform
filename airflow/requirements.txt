@@ -1,0 +1,4 @@
+apache-airflow-providers-apache-spark
+jupyterlab
+ipykernel
+pytest
